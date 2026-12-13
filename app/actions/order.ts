@@ -39,13 +39,14 @@ export async function placeOrder(payload: OrderPayload): Promise<OrderResult> {
   });
 
   if (error) {
-    const msg = error.message ?? "";
+    const msg = `${error.message ?? ""} ${error.details ?? ""} ${error.hint ?? ""}`;
     if (msg.includes("out_of_stock") || msg.includes("product_unavailable") || msg.includes("color_unavailable")) {
       return { ok: false, error: "stock" };
     }
     if (msg.includes("invalid_") || msg.includes("empty_cart")) {
       return { ok: false, error: "invalid" };
     }
+    console.error("create_order failed", error);
     return { ok: false, error: "unknown" };
   }
 

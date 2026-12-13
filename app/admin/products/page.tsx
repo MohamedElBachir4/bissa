@@ -37,9 +37,50 @@ export default function AdminProducts() {
     void load();
   }
 
+  async function setStock(id: string, stock_quantity: number) {
+    const qty = Math.max(0, Math.floor(stock_quantity));
+    const supabase = createBrowserSupabase();
+    if (!supabase) return;
+    await supabase.from("products").update({ stock_quantity: qty }).eq("id", id);
+    // Keep color quantities usable for checkout (color qty 0 blocks create_order).
+    const { data: colors } = await supabase.from("product_colors").select("id, available_quantity").eq("product_id", id);
+    for (const c of colors ?? []) {
+      if ((c.available_quantity ?? 0) <= 0 && qty > 0) {
+        await supabase.from("product_colors").update({ available_quantity: qty }).eq("id", c.id);
+      }
+    }
+    void load();
+  }
+
+  async function syncColorStock() {
+    const supabase = createBrowserSupabase();
+    if (!supabase) return;
+    const { data } = await supabase
+      .from("products")
+      .select("id, stock_quantity, product_colors(id, available_quantity)");
+    for (const p of data ?? []) {
+      const stock = Number(p.stock_quantity) || 0;
+      const colors = (p.product_colors as { id: string; available_quantity: number }[] | null) ?? [];
+      for (const c of colors) {
+        if (c.available_quantity <= 0 && stock > 0) {
+          await supabase.from("product_colors").update({ available_quantity: stock }).eq("id", c.id);
+        }
+      }
+    }
+    void load();
+  }
+
   return (
     <div>
-      <PageHead title={a.products} action={<Link href="/admin/products/new" className="btn btn-ink">{a.addProduct}</Link>} />
+      <PageHead
+        title={a.products}
+        action={
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="btn btn-line" onClick={() => void syncColorStock()}>مزامنة الألوان</button>
+            <Link href="/admin/products/new" className="btn btn-ink">{a.addProduct}</Link>
+          </div>
+        }
+      />
       <div className="admin-panel overflow-x-auto">
         <table className="w-full text-sm">
           <thead className="border-b border-ink/10 bg-sand/40">
@@ -60,7 +101,20 @@ export default function AdminProducts() {
                   <span className="mt-0.5 block text-xs text-ink/45">{p.name_fr}</span>
                 </td>
                 <td className="admin-td"><bdi>{formatPrice(Number(p.price), "دج")}</bdi></td>
-                <td className={`admin-td ${p.stock_quantity <= 5 ? "text-cocoa" : ""}`}>{p.stock_quantity}</td>
+                <td className={`admin-td ${p.stock_quantity <= 5 ? "text-cocoa" : ""}`}>
+                  <input
+                    type="number"
+                    min={0}
+                    className="admin-field w-20 py-1"
+                    defaultValue={p.stock_quantity}
+                    key={`${p.id}-${p.stock_quantity}`}
+                    onBlur={(e) => {
+                      const next = Number(e.target.value);
+                      if (!Number.isFinite(next) || next === p.stock_quantity) return;
+                      void setStock(p.id, next);
+                    }}
+                  />
+                </td>
                 <td className="admin-td">
                   <input type="checkbox" checked={p.is_active} onChange={(e) => toggle(p.id, "is_active", e.target.checked)} />
                 </td>
