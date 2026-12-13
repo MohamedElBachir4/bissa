@@ -11,6 +11,15 @@ import { Photo } from "./Photo";
 
 const phoneRe = /^(?:\+213|0)[5-7]\d{8}$/;
 
+/** Normalize Algerian phone / autofill variants before validation. */
+function normalizePhone(raw: string) {
+  let p = raw.replace(/[\s\-().]/g, "");
+  if (p.startsWith("00213")) p = "+213" + p.slice(5);
+  else if (p.startsWith("+2130") && p.length === 14) p = "+213" + p.slice(5);
+  else if (p.startsWith("213") && p.length === 12) p = "+213" + p.slice(3);
+  return p;
+}
+
 export function CheckoutForm({ lang, t }: { lang: Locale; t: Dict }) {
   const { lines, clear } = useCart();
   const [step, setStep] = useState<1 | 2>(1);
@@ -32,30 +41,50 @@ export function CheckoutForm({ lang, t }: { lang: Locale; t: Dict }) {
 
   const field = "field";
 
-  async function submit(e: React.FormEvent) {
+  async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!form.fullName.trim() || !form.wilaya || !form.city.trim() || form.address.trim().length < 6) {
+    // Read from the DOM so browser autofill is included (React state alone often misses it).
+    const fd = new FormData(e.currentTarget);
+    const values = {
+      fullName: String(fd.get("fullName") ?? "").trim(),
+      phone: String(fd.get("phone") ?? "").trim(),
+      wilaya: String(fd.get("wilaya") ?? "").trim(),
+      city: String(fd.get("city") ?? "").trim(),
+      address: String(fd.get("address") ?? "").trim(),
+      notes: String(fd.get("notes") ?? "").trim(),
+    };
+    setForm(values);
+
+    if (!values.fullName || !values.wilaya || !values.city || !values.address) {
       showToast(t["chk.required"]);
       return;
     }
-    if (!phoneRe.test(form.phone.replace(/\s/g, ""))) {
+    if (values.address.length < 6) {
+      showToast(t["chk.addresserr"]);
+      return;
+    }
+    const phone = normalizePhone(values.phone);
+    if (!phoneRe.test(phone)) {
       showToast(t["chk.phoneerr"]);
       return;
     }
     setSending(true);
     const result = await placeOrder({
-      fullName: form.fullName,
-      phone: form.phone,
-      wilaya: form.wilaya,
-      city: form.city,
-      address: form.address,
-      notes: form.notes,
+      fullName: values.fullName,
+      phone,
+      wilaya: values.wilaya,
+      city: values.city,
+      address: values.address,
+      notes: values.notes,
       items: lines.map((l) => ({ productId: l.productId, colorId: l.colorId, quantity: l.quantity })),
       idempotencyKey: idempotency.current,
     });
     setSending(false);
     if (!result.ok) {
-      showToast(result.error === "noconfig" ? t["chk.noconfig"] : t["chk.err"]);
+      if (result.error === "noconfig") showToast(t["chk.noconfig"]);
+      else if (result.error === "stock") showToast(t["chk.stock"]);
+      else if (result.error === "invalid") showToast(t["chk.required"]);
+      else showToast(t["chk.err"]);
       return;
     }
     clear();
@@ -102,16 +131,16 @@ export function CheckoutForm({ lang, t }: { lang: Locale; t: Dict }) {
       )}
 
       {step === 2 && (
-        <form className="mt-10 space-y-5 rounded-[1.6rem] bg-ivory p-6 lg:p-8" onSubmit={submit}>
+        <form className="mt-10 space-y-5 rounded-[1.6rem] bg-ivory p-6 lg:p-8" onSubmit={submit} noValidate>
           <label className="admin-label">{t["chk.name"]}
-            <input required className={field} value={form.fullName} onChange={set("fullName")} autoComplete="name" />
+            <input name="fullName" required className={field} value={form.fullName} onChange={set("fullName")} autoComplete="name" />
           </label>
           <label className="admin-label">{t["chk.phone"]}
-            <input required dir="ltr" className={field} value={form.phone} onChange={set("phone")} autoComplete="tel" placeholder="05xxxxxxxx" />
+            <input name="phone" required dir="ltr" inputMode="tel" className={field} value={form.phone} onChange={set("phone")} autoComplete="tel" placeholder="05xxxxxxxx" />
           </label>
           <label className="admin-label">{t["chk.wilaya"]}
-            <select required className={field} value={form.wilaya} onChange={set("wilaya")}>
-              <option value=""></option>
+            <select name="wilaya" required className={field} value={form.wilaya} onChange={set("wilaya")}>
+              <option value="">{t["chk.wilayaPlaceholder"]}</option>
               {wilayas.map(([code, ar, fr]) => (
                 <option key={code} value={`${code} ${lang === "ar" ? ar : fr}`}>
                   {code} — {lang === "ar" ? ar : fr}
@@ -120,13 +149,13 @@ export function CheckoutForm({ lang, t }: { lang: Locale; t: Dict }) {
             </select>
           </label>
           <label className="admin-label">{t["chk.city"]}
-            <input required className={field} value={form.city} onChange={set("city")} />
+            <input name="city" required className={field} value={form.city} onChange={set("city")} autoComplete="address-level2" />
           </label>
           <label className="admin-label">{t["chk.address"]}
-            <textarea required rows={3} className={field} value={form.address} onChange={set("address")} />
+            <textarea name="address" required rows={3} className={field} value={form.address} onChange={set("address")} autoComplete="street-address" />
           </label>
           <label className="admin-label">{t["chk.notes"]}
-            <textarea rows={2} className={field} value={form.notes} onChange={set("notes")} />
+            <textarea name="notes" rows={2} className={field} value={form.notes} onChange={set("notes")} />
           </label>
           <p className="text-sm">{t["chk.pay"]}: {t["chk.cod"]}</p>
           <p className="font-medium"><bdi>{formatPrice(subtotal, t.currency)}</bdi></p>
