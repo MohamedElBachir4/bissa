@@ -12,8 +12,35 @@ const MODEL_PATH =
   "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
 
 function mediaSrc(src: string) {
-  if (src.startsWith("photo-")) return `https://images.unsplash.com/${src}?auto=format&fit=crop&w=900&q=80`;
+  if (src.startsWith("photo-")) {
+    return `https://images.unsplash.com/${src}?auto=format&fit=crop&w=900&q=80`;
+  }
   return src;
+}
+
+async function loadBagImage(src: string): Promise<HTMLImageElement> {
+  const url = mediaSrc(src);
+  // Prefer blob URL so canvas drawing works even when CDN CORS is picky.
+  try {
+    const res = await fetch(url, { mode: "cors", credentials: "omit" });
+    if (!res.ok) throw new Error(String(res.status));
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const img = await decodeImage(objectUrl);
+    img.dataset.objectUrl = objectUrl;
+    return img;
+  } catch {
+    return decodeImage(url);
+  }
+}
+
+function decodeImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("image"));
+    img.src = url;
+  });
 }
 
 type Status = "idle" | "loading" | "live" | "denied" | "unsupported";
@@ -37,6 +64,8 @@ export function VirtualTryOn({
   const streamRef = useRef<MediaStream | null>(null);
   const facingRef = useRef<"user" | "environment">("user");
   const productRef = useRef(product);
+  const lastVideoTimeRef = useRef(-1);
+  const handSeenRef = useRef(false);
   const [status, setStatus] = useState<Status>("idle");
   const [hint, setHint] = useState("");
   const [current, setCurrent] = useState(product);
@@ -60,17 +89,44 @@ export function VirtualTryOn({
   useEffect(() => () => stop(), [stop]);
 
   useEffect(() => {
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.src = mediaSrc(current.try_on_image || current.main_image);
-    bagRef.current = img;
+    let cancelled = false;
+    const prev = bagRef.current;
+    bagRef.current = null;
+    if (prev?.dataset.objectUrl) URL.revokeObjectURL(prev.dataset.objectUrl);
+
+    void loadBagImage(current.try_on_image || current.main_image)
+      .then((img) => {
+        if (!cancelled) bagRef.current = img;
+      })
+      .catch(() => {
+        if (!cancelled) bagRef.current = null;
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [current]);
+
+  const drawBag = (
+    ctx: CanvasRenderingContext2D,
+    bag: HTMLImageElement,
+    cx: number,
+    cy: number,
+    angle: number,
+    size: number,
+  ) => {
+    const ratio = bag.naturalHeight / Math.max(1, bag.naturalWidth);
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(angle + Math.PI / 2);
+    ctx.drawImage(bag, -size / 2, -size * ratio * 0.35, size, size * ratio);
+    ctx.restore();
+  };
 
   const paint = useCallback(() => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
-    if (!video || !canvas) return;
-    if (video.readyState < 2) return;
+    if (!video || !canvas || video.readyState < 2) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
@@ -87,46 +143,52 @@ export function VirtualTryOn({
     ctx.drawImage(video, 0, 0, w, h);
     ctx.restore();
 
-    const landmarker = landmarkerRef.current;
-    if (!landmarker) return;
-
-    let result: HandLandmarkerResult | undefined;
-    try {
-      result = landmarker.detectForVideo(video, performance.now());
-    } catch {
-      return;
-    }
-
-    const hand = result.landmarks[0];
     const bag = bagRef.current;
     const cfg = productRef.current;
-    if (!hand || !bag || !bag.complete || !bag.naturalWidth) return;
+    const landmarker = landmarkerRef.current;
+    let hand: HandLandmarkerResult["landmarks"][number] | undefined;
 
-    const wrist = hand[0];
-    const index = hand[5];
-    const middle = hand[9];
-    const pinky = hand[17];
-    const mapX = (x: number) => (mirror ? 1 - x : x) * w;
-    const mapY = (y: number) => y * h;
-    const wx = mapX(wrist.x);
-    const wy = mapY(wrist.y);
-    const mx = mapX(middle.x);
-    const my = mapY(middle.y);
-    const span = Math.hypot(mapX(index.x) - mapX(pinky.x), mapY(index.y) - mapY(pinky.y));
-    const angle = Math.atan2(my - wy, mx - wx) + (cfg.try_on_rotation * Math.PI) / 180;
-    const size = Math.max(80, span * cfg.try_on_scale);
-    const cx = wx + Math.cos(angle) * span * cfg.try_on_offset_x - Math.sin(angle) * span * cfg.try_on_offset_y;
-    const cy = wy + Math.sin(angle) * span * cfg.try_on_offset_x + Math.cos(angle) * span * cfg.try_on_offset_y;
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(angle + Math.PI / 2);
-    const ratio = bag.naturalHeight / bag.naturalWidth;
-    try {
-      ctx.drawImage(bag, -size / 2, -size * ratio * 0.35, size, size * ratio);
-    } catch {
-      /* tainted / incomplete image */
+    if (landmarker && video.currentTime !== lastVideoTimeRef.current) {
+      lastVideoTimeRef.current = video.currentTime;
+      try {
+        const result = landmarker.detectForVideo(video, performance.now());
+        hand = result.landmarks[0];
+      } catch {
+        hand = undefined;
+      }
     }
-    ctx.restore();
+
+    if (hand && bag?.complete && bag.naturalWidth) {
+      handSeenRef.current = true;
+      const wrist = hand[0];
+      const index = hand[5];
+      const middle = hand[9];
+      const pinky = hand[17];
+      const mapX = (x: number) => (mirror ? 1 - x : x) * w;
+      const mapY = (y: number) => y * h;
+      const wx = mapX(wrist.x);
+      const wy = mapY(wrist.y);
+      const mx = mapX(middle.x);
+      const my = mapY(middle.y);
+      const span = Math.hypot(mapX(index.x) - mapX(pinky.x), mapY(index.y) - mapY(pinky.y));
+      const angle = Math.atan2(my - wy, mx - wx) + (cfg.try_on_rotation * Math.PI) / 180;
+      const size = Math.max(120, span * Math.max(1.8, cfg.try_on_scale));
+      const cx = wx + Math.cos(angle) * span * cfg.try_on_offset_x - Math.sin(angle) * span * cfg.try_on_offset_y;
+      const cy = wy + Math.sin(angle) * span * cfg.try_on_offset_x + Math.cos(angle) * span * cfg.try_on_offset_y;
+      try {
+        drawBag(ctx, bag, cx, cy, angle, size);
+      } catch {
+        /* ignore draw errors */
+      }
+    } else if (bag?.complete && bag.naturalWidth) {
+      // Always show a readable bag preview until / when the hand is tracked.
+      const size = Math.min(w, h) * 0.42;
+      try {
+        drawBag(ctx, bag, w * 0.5, h * 0.72, -Math.PI / 2, size);
+      } catch {
+        /* ignore */
+      }
+    }
   }, []);
 
   const loop = useCallback(() => {
@@ -140,6 +202,9 @@ export function VirtualTryOn({
     const options = {
       runningMode: "VIDEO" as const,
       numHands: 1,
+      minHandDetectionConfidence: 0.4,
+      minHandPresenceConfidence: 0.4,
+      minTrackingConfidence: 0.4,
       baseOptions: {
         modelAssetPath: MODEL_PATH,
         delegate: "GPU" as const,
@@ -165,6 +230,8 @@ export function VirtualTryOn({
     setHint(t["try.loading"]);
     cancelAnimationFrame(rafRef.current);
     rafRef.current = 0;
+    lastVideoTimeRef.current = -1;
+    handSeenRef.current = false;
     stopTracks();
     facingRef.current = facing;
 
@@ -201,16 +268,19 @@ export function VirtualTryOn({
       syncSize();
       video.onloadedmetadata = syncSize;
 
-      // Show camera immediately — do not wait for MediaPipe
       setStatus("live");
-      setHint(t["try.hand"]);
+      setHint(lang === "ar" ? "الحقيبة ظاهرة — ارفعي يدكِ لتثبيتها على المعصم" : "Le sac est visible — levez la main pour l’accrocher");
       if (!rafRef.current) rafRef.current = requestAnimationFrame(loop);
 
       try {
         await ensureLandmarker();
-        setHint(t["try.hand"]);
+        setHint(lang === "ar" ? "ارفعي يدكِ أمام الكاميرا لوضع الحقيبة" : "Levez la main face à la caméra");
       } catch {
-        setHint(lang === "ar" ? "الكاميرا تعمل، لكن تعذّر تحميل تتبّع اليد. أعيدي المحاولة." : "Caméra OK, suivi de la main indisponible. Réessayez.");
+        setHint(
+          lang === "ar"
+            ? "الكاميرا تعمل. الحقيبة ظاهرة كمعاينة — تعذّر تتبّع اليد."
+            : "Caméra OK. Sac en aperçu — suivi de la main indisponible.",
+        );
       }
     } catch (err) {
       stopTracks();
@@ -238,7 +308,6 @@ export function VirtualTryOn({
         </div>
 
         <div className="relative mx-auto max-w-lg overflow-hidden rounded-[1.75rem] bg-ink">
-          {/* Keep video in the layout so mobile browsers keep decoding frames */}
           <video
             ref={videoRef}
             className="pointer-events-none absolute inset-0 size-full object-cover opacity-0"
@@ -264,17 +333,9 @@ export function VirtualTryOn({
                   </button>
                 </div>
               )}
-              {status === "denied" && (
+              {(status === "denied" || status === "unsupported") && (
                 <div>
-                  <p className="mb-6 max-w-sm text-sm">{hint || t["try.denied"]}</p>
-                  <button type="button" className="btn btn-light" onClick={() => start("user")}>
-                    {t["try.start"]}
-                  </button>
-                </div>
-              )}
-              {status === "unsupported" && (
-                <div>
-                  <p className="mb-6 max-w-sm text-sm">{hint || t["try.unsupported"]}</p>
+                  <p className="mb-6 max-w-sm text-sm">{hint}</p>
                   <button type="button" className="btn btn-light" onClick={() => start("user")}>
                     {t["try.start"]}
                   </button>
@@ -283,7 +344,7 @@ export function VirtualTryOn({
             </div>
           )}
           {status === "live" && (
-            <p className="absolute start-4 top-4 rounded-full bg-cocoa/70 px-3 py-1 text-xs">{hint || t["try.hand"]}</p>
+            <p className="absolute start-4 top-4 max-w-[85%] rounded-full bg-cocoa/70 px-3 py-1 text-xs">{hint || t["try.hand"]}</p>
           )}
         </div>
 
