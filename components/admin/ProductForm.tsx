@@ -32,7 +32,7 @@ export function ProductForm({ productId }: { productId?: string }) {
   const router = useRouter();
   const a = adminCopy.ar;
   const [form, setForm] = useState(empty);
-  const [colors, setColors] = useState<ColorDraft[]>([{ color_name: "", color_name_ar: "", color_name_fr: "", color_code: "#7a4a2b", available_quantity: 0 }]);
+  const [colors, setColors] = useState<ColorDraft[]>([{ color_name: "", color_name_ar: "", color_name_fr: "", color_code: "#7a4a2b", available_quantity: 1 }]);
   const [categories, setCategories] = useState<{ id: string; name_ar: string }[]>([]);
   const field = "admin-field";
 
@@ -117,18 +117,29 @@ export function ProductForm({ productId }: { productId?: string }) {
       await supabase.from("product_images").insert({ product_id: id, image_url: form.main_image, is_primary: true, sort_order: 0 });
     }
     await supabase.from("product_colors").delete().eq("product_id", id);
-    await supabase.from("product_colors").insert(
-      colors
-        .filter((c) => c.color_name || c.color_code)
-        .map((c) => ({
-          product_id: id,
-          color_name: c.color_name || c.color_name_ar || "color",
-          color_name_ar: c.color_name_ar,
-          color_name_fr: c.color_name_fr,
-          color_code: c.color_code,
-          available_quantity: c.available_quantity,
-        })),
-    );
+    const colorRows = colors
+      .filter((c) => c.color_name || c.color_name_ar || c.color_code)
+      .map((c) => ({
+        product_id: id,
+        color_name: c.color_name || c.color_name_ar || "color",
+        color_name_ar: c.color_name_ar,
+        color_name_fr: c.color_name_fr,
+        color_code: c.color_code,
+        // Keep color stock in sync with product stock when left at 0
+        available_quantity: c.available_quantity > 0 ? c.available_quantity : Math.max(0, form.stock_quantity),
+      }));
+    if (colorRows.length) {
+      await supabase.from("product_colors").insert(colorRows);
+    } else if (form.stock_quantity > 0) {
+      await supabase.from("product_colors").insert({
+        product_id: id,
+        color_name: "default",
+        color_name_ar: "افتراضي",
+        color_name_fr: "Défaut",
+        color_code: "#7a4a2b",
+        available_quantity: form.stock_quantity,
+      });
+    }
     router.replace("/admin/products");
   }
 
@@ -161,15 +172,25 @@ export function ProductForm({ productId }: { productId?: string }) {
             if (url) set("main_image", url);
           }} />
         </label>
-        <label className="admin-label">صورة التجربة (PNG شفاف)
-          <input className={field} value={form.try_on_image} onChange={(e) => set("try_on_image", e.target.value)} />
-          <input className="mt-3 text-xs" type="file" accept="image/png" onChange={async (e) => {
-            const file = e.target.files?.[0];
-            if (!file) return;
-            const url = await upload(file, "try-on-images");
-            if (url) set("try_on_image", url);
-          }} />
-        </label>
+        <div>
+          <label className="admin-label">صورة التجربة الافتراضية
+            <input className={field} value={form.try_on_image} onChange={(e) => set("try_on_image", e.target.value)} />
+            <input className="mt-3 text-xs" type="file" accept="image/png" onChange={async (e) => {
+              const file = e.target.files?.[0];
+              if (!file) return;
+              if (file.type !== "image/png") {
+                showToast("ارفعِ ملف PNG فقط بخلفية شفافة");
+                return;
+              }
+              const url = await upload(file, "try-on-images");
+              if (url) set("try_on_image", url);
+            }} />
+          </label>
+          <p className="mt-2 text-xs leading-6 text-ink/55">
+            ارفعي PNG بخلفية شفافة (ليس JPG). الحقيبة وحدها مقصوصة، بدون استوديو أو أرضية.
+            يُفضّل عرض حوالي 1000–1500px، والحقيبة في المنتصف ومقبضها للأعلى.
+          </p>
+        </div>
       </div>
       <div className="flex flex-wrap gap-6 text-sm">
         <label className="flex items-center gap-2"><input type="checkbox" checked={form.is_active} onChange={(e) => set("is_active", e.target.checked)} /> {a.active}</label>
@@ -178,16 +199,17 @@ export function ProductForm({ productId }: { productId?: string }) {
       </div>
       <div className="border-t border-ink/10 pt-6">
         <p className="mb-4 text-sm font-medium">الألوان</p>
+        <p className="mb-3 text-xs text-ink/50">عمود الكمية لكل لون — إذا تركتيه 0 يُستخدم مخزون المنتج تلقائيًا.</p>
         {colors.map((c, i) => (
           <div key={i} className="mb-3 grid grid-cols-2 items-end gap-2 sm:grid-cols-5">
             <input className={field} placeholder="AR" value={c.color_name_ar} onChange={(e) => setColors((all) => all.map((x, j) => j === i ? { ...x, color_name_ar: e.target.value, color_name: e.target.value } : x))} />
             <input className={field} placeholder="FR" value={c.color_name_fr} onChange={(e) => setColors((all) => all.map((x, j) => j === i ? { ...x, color_name_fr: e.target.value } : x))} />
             <input className="h-10 w-full cursor-pointer bg-transparent" type="color" value={c.color_code} onChange={(e) => setColors((all) => all.map((x, j) => j === i ? { ...x, color_code: e.target.value } : x))} />
-            <input className={field} type="number" min={0} value={c.available_quantity} onChange={(e) => setColors((all) => all.map((x, j) => j === i ? { ...x, available_quantity: Number(e.target.value) } : x))} />
+            <input className={field} type="number" min={0} placeholder="الكمية" value={c.available_quantity} onChange={(e) => setColors((all) => all.map((x, j) => j === i ? { ...x, available_quantity: Number(e.target.value) } : x))} />
             <button type="button" className="text-xs text-ink/40 hover:text-cocoa" onClick={() => setColors((all) => all.filter((_, j) => j !== i))}>{a.delete}</button>
           </div>
         ))}
-        <button type="button" className="text-sm text-cocoa" onClick={() => setColors((all) => [...all, { color_name: "", color_name_ar: "", color_name_fr: "", color_code: "#1b1816", available_quantity: 0 }])}>+ لون</button>
+        <button type="button" className="text-sm text-cocoa" onClick={() => setColors((all) => [...all, { color_name: "", color_name_ar: "", color_name_fr: "", color_code: "#1b1816", available_quantity: Math.max(1, form.stock_quantity) }])}>+ لون</button>
       </div>
       <button className="btn btn-ink" type="submit">{a.save}</button>
     </form>

@@ -16,7 +16,16 @@ export function ProductBuyBox({ product: p, lang, t }: { product: StoreProduct; 
   const [colorId, setColorId] = useState(p.colors[0]?.id ?? null);
   const [qty, setQty] = useState(1);
   const color = p.colors.find((c) => c.id === colorId);
-  const max = color ? Math.min(20, color.available_quantity, p.stock_quantity) : Math.min(20, p.stock_quantity);
+  // If every color qty is 0 but product stock > 0 (common admin omission), use product stock.
+  const anyColorStock = p.colors.some((c) => c.available_quantity > 0);
+  const colorStock = color
+    ? color.available_quantity > 0
+      ? color.available_quantity
+      : anyColorStock
+        ? 0
+        : p.stock_quantity
+    : p.stock_quantity;
+  const max = Math.min(20, Math.max(0, p.stock_quantity), Math.max(0, colorStock));
   const inStock = max > 0;
   const name = productName(p, lang);
   const desc = lang === "ar" ? p.description_ar : p.description_fr;
